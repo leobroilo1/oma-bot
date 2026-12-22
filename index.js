@@ -1,0 +1,193 @@
+require('dotenv').config();
+const { Bot } = require('grammy');
+const { GoogleGenAI, Type } = require('@google/genai');
+
+// Função auxiliar que tenta refazer a conexão se a internet oscilar (ECONNRESET)
+async function fetchComRetry(url, opcoes = {}, tentativas = 3) {
+  for (let i = 1; i <= tentativas; i++) {
+    try {
+      return await fetch(url, opcoes);
+    } catch (erro) {
+      if (i === tentativas) throw erro; // Se falhar todas, repassa o erro
+      console.log(`⚠️ Oscilação de rede (${erro.code || erro.message}). Tentando de novo (${i}/${tentativas})...`);
+      await new Promise((resolve) => setTimeout(resolve, 2000)); // Espera 2s
+    }
+  }
+}
+
+// Puxa as IDs do arquivo .env
+const telegramToken = process.env.TELEGRAM_TOKEN;
+const trelloKey = process.env.TRELLO_API_KEY;
+const trelloToken = process.env.TRELLO_TOKEN;
+const trelloListId = process.env.TRELLO_LIST_ID;
+
+// Cria a instância do bot usando o grammY
+const bot = new Bot(telegramToken);
+const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+
+// Função que usa o Gemini para analisar texto ou imagem do flyer
+async function extrairDadosDoPost(texto, imagemBase64 = null, mimeType = null) {
+  const prompt = `
+    Você é um assistente de produção musical da produtora OMA.
+    Analise o conteúdo enviado (print de flyer ou texto de post do Instagram sobre festivais, editais ou casas para tocar).
+    Extraia as informações principais. Se alguma informação não existir, deixe como null ou "Não informado".
+    
+    // NOVO: Regra do País
+    Para o campo "pais": identifique o país do evento. Se o país não estiver citado explicitamente, mas o texto/flyer estiver em português (e não houver indício de Portugal ou outro país lusófono), considere "Brasil". Se estiver em outro idioma e não for possível determinar o país, retorne null.
+
+    Para a dataLimiteISO, converta a data final de inscrição para o formato YYYY-MM-DD (considere o ano atual e não estiver explícito). Se não houver prazo claro, retorne null.
+  `;
+
+  // Monta o pacote de envio (texto + imagem, se houver)
+  const conteudos = [prompt];
+  if (texto) conteudos.push(`Texto/Link enviado:\n${texto}`);
+  if (imagemBase64 && mimeType) {
+    conteudos.push({
+      inlineData: { data: imagemBase64, mimeType: mimeType }
+    });
+  }
+
+ // Tenta até 3 vezes no gemini-3.5-flash-lite com uma pausa de 3 segundos se o servidor estiver ocupado (503)
+  const maxTentativas = 3;
+  let response = null;
+  let ultimoErro = null;
+
+  for (let tentativa = 1; tentativa <= maxTentativas; tentativa++) {
+    try {
+      response = await ai.models.generateContent({
+        model: 'gemini-3.5-flash-lite',
+        contents: conteudos,
+        config: {
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              nomeEvento: { type: Type.STRING, description: 'Nome do festival, edital ou casa de show' },
+              cidadeEstado: { type: Type.STRING, description: 'Cidade e estado/região do evento' },
+              pais: { type: Type.STRING, description: 'País do evento (Brasil por padrão se em português sem outro país citado, ou null se indeterminado)', nullable: true },
+              dataLimiteTexto: { type: Type.STRING, description: 'Prazo de inscrição em texto legível (ex: 15 de Janeiro)' },
+              dataLimiteISO: { type: Type.STRING, description: 'Data limite no formato YYYY-MM-DD ou null', nullable: true },
+              linkInscricao: { type: Type.STRING, description: 'Link para inscrição ou perfil citado' },
+              resumo: { type: Type.STRING, description: 'Resumo curto com requisitos, cachê, formato ou detalhes importantes' }
+            },
+            required: ['nomeEvento', 'cidadeEstado', 'dataLimiteTexto', 'linkInscricao', 'resumo']
+          }
+        }
+      });
+      break; // Deu certo! Sai do loop
+    } catch (erro) {
+      ultimoErro = erro;
+      console.log(`⚠️ Tentativa ${tentativa}/${maxTentativas} falhou (${erro.status}). Aguardando 3s...`);
+      if (tentativa < maxTentativas) {
+        await new Promise((resolve) => setTimeout(resolve, 3000)); // Pausa de 3 segundos antes de tentar de novo
+      }
+    }
+  }
+
+  if (!response) {
+    throw ultimoErro;
+  }
+
+  if (!response) {
+    throw ultimoErro; // Se todos falharem, avisa o erro normalmente
+  }
+
+  return JSON.parse(response.text);
+}
+
+// Função que envia uma requisição POST para a API do Trello criando o card
+async function criarCardNoTrello(dados) {
+  const url = `https://api.trello.com/1/cards?idList=${trelloListId}&key=${trelloKey}&token=${trelloToken}`;
+
+  // Monta a localização: se tiver país, junta "Cidade/Estado - País"; se for null, usa só "Cidade/Estado"
+  const localCompleto = dados.pais ? `${dados.cidadeEstado} - ${dados.pais}` : dados.cidadeEstado;
+  const titulo = `${dados.nomeEvento} (${localCompleto})`;
+
+  const descricao = [
+    `📅 **Prazo de inscrição:** ${dados.dataLimiteTexto}`,
+    `📍 **Local:** ${localCompleto}`,
+    `🔗 **Link:** ${dados.linkInscricao}`,
+    `\n📝 **Detalhes:**\n${dados.resumo}`
+  ].join('\n');
+
+  const corpoRequisicao = {
+    name: titulo,
+    desc: descricao,
+    pos: 'top'
+  };
+
+  // Se a IA encontrou uma data válida, já agenda o prazo (Due Date) no card do Trello!
+  if (dados.dataLimiteISO && /^\d{4}-\d{2}-\d{2}$/.test(dados.dataLimiteISO)) {
+    corpoRequisicao.due = `${dados.dataLimiteISO}T18:00:00.000Z`;
+  }
+
+  const resposta = await fetchComRetry(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(corpoRequisicao)
+  });
+
+  if (!resposta.ok) {
+    const erro = await resposta.text();
+    throw new Error(`Erro no Trello: ${erro}`);
+  }
+
+  return await resposta.json();
+}
+
+// Escuta mensagens (texto ou foto/print) no Telegram
+bot.on('message', async (ctx) => {
+  const texto = ctx.message.text || ctx.message.caption || '';
+  const fotos = ctx.message.photo;
+
+  if (!texto && !fotos) {
+    await ctx.reply('⚠️ Me envie um print do flyer ou cole a legenda/link do post!');
+    return;
+  }
+
+  try {
+    await ctx.reply('🧠 Lendo informações com IA e montando o card da OMA...');
+
+    let imagemBase64 = null;
+    let mimeType = null;
+
+    // Se você mandou uma foto/print, baixa a imagem dos servidores do Telegram
+    if (fotos && fotos.length > 0) {
+      const maiorFoto = fotos[fotos.length - 1]; // Pega a versão em maior resolução
+      const arquivo = await ctx.api.getFile(maiorFoto.file_id);
+      const urlDownload = `https://api.telegram.org/file/bot${telegramToken}/${arquivo.file_path}`;
+      
+      const resImagem = await fetchComRetry(urlDownload);
+      const buffer = await resImagem.arrayBuffer();
+      imagemBase64 = Buffer.from(buffer).toString('base64');
+      mimeType = 'image/jpeg';
+    }
+
+    // 1. Extrai os dados estruturados com o Gemini
+    const dadosExtraidos = await extrairDadosDoPost(texto, imagemBase64, mimeType);
+
+    // 2. Cria o card no Trello
+    const cardCriado = await criarCardNoTrello(dadosExtraidos);
+
+    // 3. Monta a localização para confirmar no Telegram
+    const localTexto = dadosExtraidos.pais 
+      ? `${dadosExtraidos.cidadeEstado} - ${dadosExtraidos.pais}` 
+      : dadosExtraidos.cidadeEstado;
+
+    await ctx.reply(
+      `✅ **Card criado na lista da OMA!**\n\n` +
+      `🎸 **Evento:** ${dadosExtraidos.nomeEvento}\n` +
+      `📍 **Local:** ${localTexto}\n` +
+      `📅 **Prazo:** ${dadosExtraidos.dataLimiteTexto}\n` +
+      `🔗 ${cardCriado.shortUrl}`,
+      { parse_mode: 'Markdown' }
+    );
+  } catch (erro) {
+    console.error(erro);
+    await ctx.reply('❌ Erro ao processar. Dá uma olhada no terminal do VS Code!');
+  }
+});
+
+// Liga o bot
+console.log('🤖 Bot da OMA iniciado! Pode mandar mensagem no Telegram...');
+bot.start();
