@@ -190,4 +190,13 @@ bot.on('message', async (ctx) => {
 
 // Liga o bot
 console.log('🤖 Bot da OMA iniciado! Pode mandar mensagem no Telegram...');
+
+const http = require('http');
+
+// Cria um servidor simples apenas para o Render manter o bot ativo
+http.createServer((req, res) => {
+  res.writeHead(200, { 'Content-Type': 'text/plain' });
+  res.end('Bot da OMA rodando!');
+}).listen(process.env.PORT || 3000);
+
 bot.start();
