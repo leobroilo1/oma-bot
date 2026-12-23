@@ -22,7 +22,7 @@ const trelloToken = process.env.TRELLO_TOKEN;
 const trelloListId = process.env.TRELLO_LIST_ID;
 const tavilyApiKey = process.env.TAVILY_API_KEY;
 
-// Cria a instância do bot usando o grammY
+// Cria a instância do bot usando o grammy e acessa a IA do Gemini via Google GenAI
 const bot = new Bot(telegramToken);
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
 
@@ -102,7 +102,7 @@ async function pesquisarDetalhesNaWeb(nomeEvento, cidadeEstado, pais) {
 
   try {
     const local = [cidadeEstado, pais].filter((v) => v && v !== 'Não informado').join(' ');
-    const query = `${nomeEvento} ${local} festival edital inscricao site oficial`.trim();
+    const query = `${nomeEvento} ${local} festival edital inscricao site oficial (responda em portugues brasileiro)`.trim();
 
     const resposta = await fetchComRetry('https://api.tavily.com/search', {
       method: 'POST',
