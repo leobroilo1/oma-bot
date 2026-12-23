@@ -20,6 +20,7 @@ const telegramToken = process.env.TELEGRAM_TOKEN;
 const trelloKey = process.env.TRELLO_API_KEY;
 const trelloToken = process.env.TRELLO_TOKEN;
 const trelloListId = process.env.TRELLO_LIST_ID;
+const tavilyApiKey = process.env.TAVILY_API_KEY;
 
 // Cria a instância do bot usando o grammY
 const bot = new Bot(telegramToken);
@@ -95,22 +96,48 @@ async function extrairDadosDoPost(texto, imagemBase64 = null, mimeType = null) {
   return JSON.parse(response.text);
 }
 
-// Busca informações adicionais sobre o evento usando o Google Search integrado ao Gemini
-async function pesquisarDetalhesNaWeb(nomeEvento, cidadeEstado) {
-  try {
-    const consulta = `Pesquise informações oficiais e recentes sobre o evento/edital/casa de show "${nomeEvento}" em "${cidadeEstado}". Encontre o site oficial ou perfil do Instagram, link de inscrição (se houver) e um breve contexto sobre o evento (estilo musical, porte ou histórico). Se não encontrar nada confiável, responda apenas "Sem informações adicionais na web."`;
+// Busca informações adicionais sobre o evento usando a API gratuita da Tavily
+async function pesquisarDetalhesNaWeb(nomeEvento, cidadeEstado, pais) {
+  if (!tavilyApiKey || !nomeEvento || nomeEvento === 'Não informado') return '';
 
-    const resBusca = await ai.models.generateContent({
-      model: 'gemini-3.5-flash-lite',
-      contents: consulta,
-      config: {
-        tools: [{ googleSearch: {} }]
-      }
+  try {
+    const local = [cidadeEstado, pais].filter((v) => v && v !== 'Não informado').join(' ');
+    const query = `${nomeEvento} ${local} festival edital inscricao site oficial`.trim();
+
+    const resposta = await fetchComRetry('https://api.tavily.com/search', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        api_key: tavilyApiKey,
+        query: query,
+        search_depth: 'basic',
+        include_answer: true,
+        max_results: 3
+      })
     });
 
-    return resBusca.text || '';
+    if (!resposta.ok) {
+      console.log('⚠️ Erro na Tavily:', resposta.status);
+      return '';
+    }
+
+    const dadosBusca = await resposta.json();
+    const partes = [];
+
+    if (dadosBusca.answer) {
+      partes.push(dadosBusca.answer);
+    }
+
+    if (dadosBusca.results && dadosBusca.results.length > 0) {
+      const links = dadosBusca.results
+        .map((r) => `- [${r.title}](${r.url})`)
+        .join('\n');
+      partes.push(`**Fontes encontradas:**\n${links}`);
+    }
+
+    return partes.join('\n\n');
   } catch (erro) {
-    console.log('⚠️ Não foi possível buscar detalhes extras na web:', erro.message);
+    console.log('⚠️ Não foi possível buscar detalhes na Tavily:', erro.message);
     return '';
   }
 }
@@ -186,9 +213,14 @@ bot.on('message', async (ctx) => {
     // 1. Extrai os dados estruturados com o Gemini
     const dadosExtraidos = await extrairDadosDoPost(texto, imagemBase64, mimeType);
 
-    // 1.5 Busca informações extras na web sobre o evento
-    const infoWeb = await pesquisarDetalhesNaWeb(dadosExtraidos.nomeEvento, dadosExtraidos.cidadeEstado);
-    if (infoWeb && !infoWeb.includes('Sem informações adicionais')) {
+    // 1.5. Busca informações extras na web via Tavily
+    const infoWeb = await pesquisarDetalhesNaWeb(
+      dadosExtraidos.nomeEvento,
+      dadosExtraidos.cidadeEstado,
+      dadosExtraidos.pais
+    );
+
+    if (infoWeb) {
       dadosExtraidos.resumo += `\n\n🌐 **Pesquisa Web:**\n${infoWeb}`;
     }
 
