@@ -101,7 +101,7 @@ async function pesquisarDetalhesNaWeb(nomeEvento, cidadeEstado) {
     const consulta = `Pesquise informações oficiais e recentes sobre o evento/edital/casa de show "${nomeEvento}" em "${cidadeEstado}". Encontre o site oficial ou perfil do Instagram, link de inscrição (se houver) e um breve contexto sobre o evento (estilo musical, porte ou histórico). Se não encontrar nada confiável, responda apenas "Sem informações adicionais na web."`;
 
     const resBusca = await ai.models.generateContent({
-      model: 'gemini-2.5-flash',
+      model: 'gemini-3.5-flash-lite',
       contents: consulta,
       config: {
         tools: [{ googleSearch: {} }]
