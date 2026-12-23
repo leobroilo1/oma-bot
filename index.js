@@ -95,6 +95,26 @@ async function extrairDadosDoPost(texto, imagemBase64 = null, mimeType = null) {
   return JSON.parse(response.text);
 }
 
+// Busca informações adicionais sobre o evento usando o Google Search integrado ao Gemini
+async function pesquisarDetalhesNaWeb(nomeEvento, cidadeEstado) {
+  try {
+    const consulta = `Pesquise informações oficiais e recentes sobre o evento/edital/casa de show "${nomeEvento}" em "${cidadeEstado}". Encontre o site oficial ou perfil do Instagram, link de inscrição (se houver) e um breve contexto sobre o evento (estilo musical, porte ou histórico). Se não encontrar nada confiável, responda apenas "Sem informações adicionais na web."`;
+
+    const resBusca = await ai.models.generateContent({
+      model: 'gemini-3.5-flash-lite',
+      contents: consulta,
+      config: {
+        tools: [{ googleSearch: {} }]
+      }
+    });
+
+    return resBusca.text || '';
+  } catch (erro) {
+    console.log('⚠️ Não foi possível buscar detalhes extras na web:', erro.message);
+    return '';
+  }
+}
+
 // Função que envia uma requisição POST para a API do Trello criando o card
 async function criarCardNoTrello(dados) {
   const url = `https://api.trello.com/1/cards?idList=${trelloListId}&key=${trelloKey}&token=${trelloToken}`;
@@ -165,6 +185,12 @@ bot.on('message', async (ctx) => {
 
     // 1. Extrai os dados estruturados com o Gemini
     const dadosExtraidos = await extrairDadosDoPost(texto, imagemBase64, mimeType);
+
+    // 1.5 Busca informações extras na web sobre o evento
+    const infoWeb = await pesquisarDetalhesNaWeb(dadosExtraidos.nomeEvento, dadosExtraidos.cidadeEstado);
+    if (infoWeb && !infoWeb.includes('Sem informações adicionais')) {
+      dadosExtraidos.resumo += `\n\n🌐 **Pesquisa Web:**\n${infoWeb}`;
+    }
 
     // 2. Cria o card no Trello
     const cardCriado = await criarCardNoTrello(dadosExtraidos);
