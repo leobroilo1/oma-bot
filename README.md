@@ -18,7 +18,7 @@ Bot em Node.js responsável por receber prints de flyers, links ou legendas de e
 
 | Serviço | Função no Projeto | Onde Gerenciar / Painel |
 | :--- | :--- | :--- |
-| **GitHub** | Armazena o código-fonte (`index.js`, `package.json`) e dispara deploys automáticos. | `github.com/leobroilo1/oma-bot` |
+| **GitHub** | Armazena o código-fonte (`index.js`, `package.json`) e dispara deploys automáticos. | `github` |
 | **Render** | Hospeda o servidor Node.js na nuvem 24/7 com servidor HTTP ativo. | `dashboard.render.com` |
 | **Monitor Uptime (ex: UptimeRobot / Cron-job.org)** | Faz *pings* periódicos em `https://oma-bot.onrender.com` para impedir que o plano gratuito do Render hiberne por inatividade. | Painel do seu monitor (UptimeRobot / Cron-job.org) |
 | **Telegram Bot API** | Interface de conversa onde os prints e links são enviados ao bot (via biblioteca `grammy`). | `@BotFather` no Telegram |
