@@ -182,6 +182,99 @@ async function criarCardNoTrello(dados) {
   return await resposta.json();
 }
 
+// Lê o conteúdo de URLs públicas usando a Tavily Extract API
+async function extrairConteudoDasUrls(urls) {
+  if (!tavilyApiKey || urls.length === 0) return '';
+
+  try {
+    const resposta = await fetchComRetry('https://api.tavily.com/extract', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        api_key: tavilyApiKey,
+        urls: urls
+      })
+    });
+
+    if (!resposta.ok) return '';
+
+    const dados = await resposta.json();
+    if (!dados.results || dados.results.length === 0) return '';
+
+    // Limita a ~4.000 caracteres por página para manter a resposta rápida e dentro do limite gratuito
+    return dados.results
+      .map((r) => `Conteúdo de ${r.url}:\n${(r.raw_content || '').slice(0, 4000)}`)
+      .join('\n\n---\n\n');
+  } catch (erro) {
+    console.error('⚠️ Erro ao ler URLs na Tavily:', erro.message);
+    return '';
+  }
+}
+
+// Busca o card atual no Trello, enriquece com o conteúdo dos links e atualiza a descrição
+async function enriquecerCardComLinks(cardId, comentarioTexto, urls) {
+  const urlCard = `https://api.trello.com/1/cards/${cardId}?key=${trelloKey}&token=${trelloToken}`;
+
+  // 1. Pega os dados atuais do card no Trello
+  const resCard = await fetchComRetry(urlCard);
+  if (!resCard.ok) return;
+  const cardAtual = await resCard.json();
+
+  // 2. Extrai o texto das páginas dos links enviados no comentário
+  const conteudoPaginas = await extrairConteudoDasUrls(urls);
+  if (!conteudoPaginas) {
+    await fetchComRetry(`https://api.trello.com/1/cards/${cardId}/actions/comments?key=${trelloKey}&token=${trelloToken}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        text: '⚠️ Não consegui ler o conteúdo público desses links (podem exigir login ou bloquear leitura automática).'
+      })
+    });
+    return;
+  }
+
+  // 3. Pede ao Gemini para consolidar a descrição antiga com os novos detalhes dos links
+  const promptAtualizacao = `
+Você é assistente de produção da produtora musical OMA.
+Abaixo está a descrição atual de um card no Trello e o conteúdo extraído de links oficiais/editais comentados no card.
+
+DESCRIÇÃO ATUAL DO CARD:
+${cardAtual.desc}
+
+COMENTÁRIO DO USUÁRIO:
+${comentarioTexto}
+
+CONTEÚDO EXTRAÍDO DOS LINKS:
+${conteudoPaginas}
+
+Reescreva e atualize a descrição completa do card em português (pt-BR) mantendo os dados originais que continuam válidos e preenchendo os novos detalhes encontrados (prazo exato de inscrição, link direto do formulário/inscrição, cachê/ajuda de custo, requisitos/documentos exigidos e resumo das regras).
+Use formatação limpa em Markdown com emojis, sem inventar informações que não estejam nos textos.
+`;
+
+  const respostaIA = await ai.models.generateContent({
+    model: 'gemini-3.5-flash-lite',
+    contents: promptAtualizacao
+  });
+
+  const novaDescricao = respostaIA.text.trim();
+
+  // 4. Atualiza a descrição do card no Trello
+  await fetchComRetry(urlCard, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ desc: novaDescricao })
+  });
+
+  // 5. Deixa um comentário de confirmação no próprio card
+  await fetchComRetry(`https://api.trello.com/1/cards/${cardId}/actions/comments?key=${trelloKey}&token=${trelloToken}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      text: '✅ Card atualizado automaticamente com as informações extraídas dos links!'
+    })
+  });
+}
+
 // Escuta mensagens (texto ou foto/print) no Telegram
 bot.on('message', async (ctx) => {
   const texto = ctx.message.text || ctx.message.caption || '';
@@ -254,10 +347,62 @@ const http = require('http');
 const PORT = process.env.PORT || 3000;
 
 http.createServer((req, res) => {
-  res.writeHead(200, { 'Content-Type': 'text/plain' });
+  // Rota exclusiva para o Webhook do Trello
+  if (req.url === '/trello-webhook') {
+    // O Trello envia uma requisição HEAD para verificar se o servidor existe antes de criar o webhook
+    if (req.method === 'HEAD') {
+      res.writeHead(200);
+      res.end();
+      return;
+    }
+
+    // Quando alguém comenta no Trello, ele envia um POST com os dados do evento
+    if (req.method === 'POST') {
+      let body = '';
+      req.on('data', (chunk) => { body += chunk.toString(); });
+      req.on('end', () => {
+        // Responde 200 imediatamente para o Trello não achar que deu timeout
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+
+        try {
+          const evento = JSON.parse(body);
+          const acao = evento.action;
+
+          // Filtra apenas comentários novos (commentCard) e ignora comentários feitos pelo próprio bot
+          if (acao && acao.type === 'commentCard') {
+            const textoComentario = acao.data?.text || '';
+            const cardId = acao.data?.card?.id;
+
+            // Ignora respostas automáticas do próprio bot para evitar loop infinito
+            if (
+              textoComentario.startsWith('✅ Card atualizado') ||
+              textoComentario.startsWith('⚠️ Não consegui ler')
+            ) {
+              return;
+            }
+
+            // Procura por links (http:// ou https://) no comentário
+            const urlsEncontradas = textoComentario.match(/https?:\/\/[^\s)]+/g);
+
+            if (cardId && urlsEncontradas && urlsEncontradas.length > 0) {
+              console.log(`🔎 Lendo ${urlsEncontradas.length} link(s) para atualizar o card ${cardId}...`);
+              enriquecerCardComLinks(cardId, textoComentario, urlsEncontradas);
+            }
+          }
+        } catch (err) {
+          console.error('Erro ao processar webhook do Trello:', err.message);
+        }
+      });
+      return;
+    }
+  }
+
+  // Resposta padrão para o monitor de uptime (Keep-Alive)
+  res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
   res.end('Bot da OMA rodando!');
-}).listen(PORT, '0.0.0.0', () => {
-  console.log(`🌐 Servidor HTTP ativo na porta ${PORT}`);
+}).listen(PORT, () => {
+  console.log(`Servidor HTTP ativo na porta ${PORT}`);
 });
 
 bot.start();
