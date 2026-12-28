@@ -247,7 +247,7 @@ async function extrairConteudoDasUrls(urls) {
   }
 }
 
-// Busca o card atual no Trello, enriquece com o conteúdo dos links e atualiza a descrição
+// Busca o card atual no Trello, enriquece com o conteúdo dos links e anexa na descrição sem apagar o original
 async function enriquecerCardComLinks(cardId, comentarioTexto, urls) {
   const urlCard = `https://api.trello.com/1/cards/${cardId}?key=${trelloKey}&token=${trelloToken}`;
 
@@ -269,13 +269,10 @@ async function enriquecerCardComLinks(cardId, comentarioTexto, urls) {
     return;
   }
 
-  // 3. Pede ao Gemini para consolidar a descrição antiga com os novos detalhes dos links
+  // 3. Pede ao Gemini para gerar APENAS o complemento com base nos links novos
   const promptAtualizacao = `
 Você é assistente de produção da produtora musical OMA.
-Abaixo está a descrição atual de um card no Trello e o conteúdo extraído de links oficiais/editais comentados no card.
-
-DESCRIÇÃO ATUAL DO CARD:
-${cardAtual.desc}
+Abaixo está o conteúdo extraído de links oficiais/editais comentados em um card do Trello.
 
 COMENTÁRIO DO USUÁRIO:
 ${comentarioTexto}
@@ -283,8 +280,8 @@ ${comentarioTexto}
 CONTEÚDO EXTRAÍDO DOS LINKS:
 ${conteudoPaginas}
 
-Reescreva e atualize a descrição completa do card em português (pt-BR) mantendo os dados originais que continuam válidos e preenchendo os novos detalhes encontrados (prazo exato de inscrição, link direto do formulário/inscrição, cachê/ajuda de custo, requisitos/documentos exigidos e resumo das regras).
-Use formatação limpa em Markdown com emojis, sem inventar informações que não estejam nos textos.
+Gere um bloco complementar em português (pt-BR) resumindo os novos detalhes encontrados nesses links (prazo exato de inscrição, link direto do formulário/inscrição, cachê/ajuda de custo, requisitos/documentos exigidos e resumo das regras).
+Use formatação limpa em Markdown com emojis, começando com o título "### 📋 Detalhamento dos Links". Não repita dados genéricos e não invente informações que não estejam nos textos.
 `;
 
   const respostaIA = await ai.models.generateContent({
@@ -292,9 +289,11 @@ Use formatação limpa em Markdown com emojis, sem inventar informações que n�
     contents: promptAtualizacao
   });
 
-  const novaDescricao = respostaIA.text.trim();
+  const blocoNovo = respostaIA.text.trim();
 
-  // 4. Atualiza a descrição do card no Trello
+  // 4. Mantém a descrição original 100% intacta e anexa o novo bloco ao final
+  const novaDescricao = `${cardAtual.desc}\n\n---\n\n${blocoNovo}`;
+
   await fetchComRetry(urlCard, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
@@ -306,7 +305,7 @@ Use formatação limpa em Markdown com emojis, sem inventar informações que n�
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      text: '✅ Card atualizado automaticamente com as informações extraídas dos links!'
+      text: '✅ Detalhamento dos links adicionado ao final da descrição do card!'
     })
   });
 }
