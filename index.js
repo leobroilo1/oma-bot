@@ -182,11 +182,14 @@ async function criarCardNoTrello(dados) {
   return await resposta.json();
 }
 
-// Lê o conteúdo de URLs públicas usando a Tavily Extract API
+// Lê o conteúdo de URLs públicas usando a Tavily Extract API (com plano B via Search)
 async function extrairConteudoDasUrls(urls) {
   if (!tavilyApiKey || urls.length === 0) return '';
 
+  const textosColetados = [];
+
   try {
+    // Tentativa 1: Extração direta da página
     const resposta = await fetchComRetry('https://api.tavily.com/extract', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -196,15 +199,48 @@ async function extrairConteudoDasUrls(urls) {
       })
     });
 
-    if (!resposta.ok) return '';
+    if (resposta.ok) {
+      const dados = await resposta.json();
+      if (dados.results && dados.results.length > 0) {
+        dados.results.forEach((r) => {
+          if (r.raw_content) {
+            textosColetados.push(`Conteúdo de ${r.url}:\n${r.raw_content.slice(0, 4000)}`);
+          }
+        });
+      }
+    }
 
-    const dados = await resposta.json();
-    if (!dados.results || dados.results.length === 0) return '';
+    // Tentativa 2 (Plano B): Se alguma URL não pôde ser extraída diretamente (ex: Google Forms), busca na web por ela
+    if (textosColetados.length === 0) {
+      for (const url of urls) {
+        const resBusca = await fetchComRetry('https://api.tavily.com/search', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            api_key: tavilyApiKey,
+            query: url,
+            search_depth: 'basic',
+            include_answer: true,
+            max_results: 3
+          })
+        });
 
-    // Limita a ~4.000 caracteres por página para manter a resposta rápida e dentro do limite gratuito
-    return dados.results
-      .map((r) => `Conteúdo de ${r.url}:\n${(r.raw_content || '').slice(0, 4000)}`)
-      .join('\n\n---\n\n');
+        if (resBusca.ok) {
+          const dadosBusca = await resBusca.json();
+          if (dadosBusca.answer) {
+            textosColetados.push(`Resumo encontrado na web sobre ${url}:\n${dadosBusca.answer}`);
+          }
+          if (dadosBusca.results && dadosBusca.results.length > 0) {
+            const trechos = dadosBusca.results
+              .map((r) => `- ${r.title}: ${r.content}`)
+              .join('\n');
+            textosColetados.push(`Trechos indexados relacionados a ${url}:\n${trechos}`);
+          }
+        }
+      }
+    }
+
+    return textosColetados.join('\n\n---\n\n');
   } catch (erro) {
     console.error('⚠️ Erro ao ler URLs na Tavily:', erro.message);
     return '';
